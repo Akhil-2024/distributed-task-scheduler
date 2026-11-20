@@ -10,16 +10,21 @@ import (
 	"task-scheduler/internal/repository"
 )
 
+// JobService contains job-related business logic.
 type JobService struct {
 	repository *repository.JobRepository
 }
 
-func NewJobService(repository *repository.JobRepository) *JobService {
+// NewJobService creates a new job service.
+func NewJobService(
+	repo *repository.JobRepository,
+) *JobService {
 	return &JobService{
-		repository: repository,
+		repository: repo,
 	}
 }
 
+// CreateJobRequest represents a job creation request.
 type CreateJobRequest struct {
 	Type       string                 `json:"type"`
 	Payload    map[string]interface{} `json:"payload"`
@@ -27,6 +32,7 @@ type CreateJobRequest struct {
 	MaxRetries int                    `json:"max_retries"`
 }
 
+// generateID creates a random job ID.
 func generateID() (string, error) {
 	bytes := make([]byte, 8)
 
@@ -38,7 +44,10 @@ func generateID() (string, error) {
 	return hex.EncodeToString(bytes), nil
 }
 
-func (s *JobService) CreateJob(request CreateJobRequest) (*model.Job, error) {
+// CreateJob validates and stores a new job.
+func (s *JobService) CreateJob(
+	request CreateJobRequest,
+) (*model.Job, error) {
 
 	if request.Type == "" {
 		return nil, errors.New("job type is required")
@@ -71,18 +80,45 @@ func (s *JobService) CreateJob(request CreateJobRequest) (*model.Job, error) {
 		UpdatedAt:  now,
 	}
 
-	err = s.repository.Create(job)
-	if err != nil {
+	if err := s.repository.Create(job); err != nil {
 		return nil, err
 	}
 
 	return job, nil
 }
 
-func (s *JobService) GetJob(id string) (*model.Job, error) {
+// GetJob returns a job by its ID.
+func (s *JobService) GetJob(
+	id string,
+) (*model.Job, error) {
 	return s.repository.GetByID(id)
 }
 
+// GetAllJobs returns all stored jobs.
 func (s *JobService) GetAllJobs() ([]*model.Job, error) {
 	return s.repository.GetAll()
+}
+
+// RetryJob manually retries a DEAD job.
+func (s *JobService) RetryJob(
+	id string,
+) (*model.Job, error) {
+
+	if id == "" {
+		return nil, errors.New("job id is required")
+	}
+
+	return s.repository.RetryDead(id)
+}
+
+// CancelJob cancels a QUEUED job.
+func (s *JobService) CancelJob(
+	id string,
+) (*model.Job, error) {
+
+	if id == "" {
+		return nil, errors.New("job id is required")
+	}
+
+	return s.repository.CancelQueued(id)
 }
