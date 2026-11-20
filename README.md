@@ -1,981 +1,231 @@
 # Distributed Task Scheduler & Fault-Tolerant Job Processing Platform
 
-A backend/distributed-systems project built in **Go** to learn and demonstrate job scheduling, worker coordination, retries, fault tolerance, message queues, caching, distributed locking, containerization, orchestration, and monitoring.
+A Go-based asynchronous background-job platform using **PostgreSQL, Apache Kafka, Redis, REST APIs, and Docker**. The project explores durable scheduling, concurrent workers, transactional messaging, retries, and failure recovery.
 
-> **Current status:** Core REST API, PostgreSQL persistence, worker execution, priority scheduling, safe concurrent job claiming, retry logic, exponential backoff, and DEAD-state handling are implemented. Kafka, Redis, Docker, Kubernetes, monitoring, and several production-hardening features are still planned.
+> **Status — 21 Nov 2026:** The complete Docker-hosted **REST API → PostgreSQL transactional outbox → Kafka → Kafka worker → PostgreSQL** path has been verified locally. **Important:** the latest application source currently lives in the developer's local workspace and may not yet be reflected by this GitHub branch. This README tracks both locally verified features and remaining work; it does not imply all listed files have already been pushed.
 
----
-
-## 1. Project Goal
-
-Build a scalable and fault-tolerant platform where clients can submit background jobs and workers process them asynchronously.
-
-Example flow:
-
-```text
-Client
-  |
-  v
-Go REST API
-  |
-  v
-PostgreSQL
-  |
-  v
-Job Queue / Scheduler
-  |
-  +------> Worker 1
-  +------> Worker 2
-  +------> Worker 3
-  |
-  v
-Retry / Failure Handling
-```
-
-The final version will use:
-
-- Go
-- PostgreSQL
-- Kafka
-- Redis
-- REST
-- gRPC
-- Docker
-- Kubernetes
-- Prometheus
-- Grafana
-
----
-
-## 2. Current Architecture
+## Architecture
 
 ```text
 Postman / Client
       |
       v
-+------------------+
-|     Go API       |
-+------------------+
+Go REST API (Docker, host port 8081)
       |
       v
-+------------------+
-|   PostgreSQL     |
-|    jobs table    |
-+------------------+
-      ^
-      |
-+------------------+
-|   Go Worker      |
-+------------------+
+PostgreSQL (Windows host; durable source of truth)
+      |                  |
+      | jobs             | job_outbox
+      ^                  v
+      |             Outbox Publisher (Docker)
+      |                  |
+      |                  v
+      |            Apache Kafka: jobs topic
+      |                  |
+      |                  v
+      +------------ Kafka Worker (Docker)
+                     claim specific job_id,
+                     execute and update results
+
+Redis (Docker): client connection and short-lived lock utility
+tested separately; not yet wired into the job execution path.
 ```
 
-The worker currently polls PostgreSQL and safely claims queued jobs using:
-
-```sql
-FOR UPDATE SKIP LOCKED
-```
-
-This prevents two workers from processing the same queued job at the same time.
-
----
-
-## 3. Features Completed
-
-### REST API
-- [x] `GET /health`
-- [x] `POST /jobs`
-- [x] `GET /jobs`
-- [x] `GET /jobs/{id}`
-
-### Job Model
-- [x] Unique job ID
-- [x] Job type
-- [x] JSON payload
-- [x] Status
-- [x] Priority
-- [x] Retry count
-- [x] Maximum retries
-- [x] Created timestamp
-- [x] Updated timestamp
-
-### PostgreSQL
-- [x] Persistent job storage
-- [x] JSONB payload
-- [x] Job status tracking
-- [x] Retry metadata
-- [x] `last_error`
-- [x] `next_retry_at`
-
-### Worker
-- [x] Worker process
-- [x] Priority-based job selection
-- [x] Job status transition
-- [x] `QUEUED -> PROCESSING -> SUCCESS`
-- [x] Multiple-worker-safe claiming
-- [x] PostgreSQL row locking
-- [x] `FOR UPDATE SKIP LOCKED`
-
-### Fault Tolerance
-- [x] Simulated job failures
-- [x] Retry count tracking
-- [x] Exponential backoff
-- [x] Maximum retry limit
-- [x] `DEAD` status after max retries
-- [x] Error storage in PostgreSQL
-
----
-
-## 4. Job Lifecycle
-
-Successful job:
-
-```text
-QUEUED
-   |
-   v
-PROCESSING
-   |
-   v
-SUCCESS
-```
-
-Failed job with retries:
-
-```text
-QUEUED
-   |
-   v
-PROCESSING
-   |
-   v
-FAILED
-   |
-   v
-QUEUED (retry scheduled)
-   |
-   v
-PROCESSING
-   |
-   v
-...
-   |
-   v
-DEAD
-```
-
----
-
-## 5. Priority Scheduling
-
-Jobs are selected using:
-
-```sql
-ORDER BY priority DESC, created_at ASC
-```
-
-Example:
-
-```text
-Priority 10 -> processed first
-Priority 5  -> processed next
-Priority 2  -> processed later
-```
-
-When jobs have the same priority, the older job is selected first.
-
----
-
-## 6. Safe Concurrent Job Claiming
-
-To support multiple workers safely, PostgreSQL row locking is used:
-
-```sql
-SELECT id, job_type, retry_count, max_retries
-FROM jobs
-WHERE status = 'QUEUED'
-ORDER BY priority DESC, created_at ASC
-FOR UPDATE SKIP LOCKED
-LIMIT 1;
-```
-
-### Why this matters
-
-Without row locking:
-
-```text
-Worker 1 -> Job A
-Worker 2 -> Job A
-```
-
-With `FOR UPDATE SKIP LOCKED`:
-
-```text
-Worker 1 -> Job A
-Worker 2 -> Job B
-Worker 3 -> Job C
-```
-
----
-
-## 7. Retry Strategy
-
-A failed job is retried using exponential backoff.
-
-Example:
-
-```text
-Retry 1 -> wait 2 seconds
-Retry 2 -> wait 4 seconds
-Retry 3 -> max retries reached
-```
-
-Current formula:
-
-```text
-delay = 2 ^ retry_count
-```
-
-After the retry limit is reached:
-
-```text
-status = DEAD
-```
-
----
-
-## 8. Database Schema
-
-Current `jobs` table:
-
-```sql
-CREATE TABLE jobs (
-    id VARCHAR(50) PRIMARY KEY,
-    job_type VARCHAR(100) NOT NULL,
-    payload JSONB,
-    status VARCHAR(30) NOT NULL,
-    priority INT DEFAULT 0,
-    retry_count INT DEFAULT 0,
-    max_retries INT DEFAULT 3,
-    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-);
-```
-
-Additional fields:
-
-```sql
-ALTER TABLE jobs
-ADD COLUMN last_error TEXT,
-ADD COLUMN next_retry_at TIMESTAMPTZ;
-```
-
----
-
-## 9. Project Structure
-
-```text
-distributed-task-scheduler/
-|
-|-- cmd/
-|   |-- api/
-|   |   `-- main.go
-|   |
-|   `-- worker/
-|       `-- main.go
-|
-|-- internal/
-|   |-- database/
-|   |   `-- db.go
-|   |
-|   |-- handler/
-|   |   `-- job_handler.go
-|   |
-|   |-- model/
-|   |   `-- job.go
-|   |
-|   |-- repository/
-|   |   `-- job_repository.go
-|   |
-|   `-- service/
-|       `-- job_service.go
-|
-|-- go.mod
-|-- go.sum
-|-- .gitignore
-`-- README.md
-```
-
----
-
-## 10. Local Setup
-
-### Requirements
-
-Install:
-
-- Go
-- PostgreSQL
-- pgAdmin 4
-- Git
-- Postman
-
-### Create database
-
-Create:
-
-```text
-task_scheduler
-```
-
-### Environment variable
-
-Set the PostgreSQL connection string before starting the API or worker.
-
-Windows Command Prompt:
-
-```bat
-set DATABASE_URL=postgres://postgres:<URL_ENCODED_PASSWORD>@localhost:5432/task_scheduler
-```
-
-> Never commit your real database password to GitHub.
-
-### Start API
-
-```bat
-go run ./cmd/api
-```
-
-Expected:
-
-```text
-Connected to PostgreSQL successfully
-Distributed Task Scheduler
-Server running on http://localhost:8080
-```
-
-### Start worker
-
-Open another terminal:
-
-```bat
-go run ./cmd/worker
-```
-
-Expected:
-
-```text
-Worker connected to PostgreSQL
-Worker started...
-```
-
----
-
-## 11. API Examples
-
-### Health Check
-
-```http
-GET /health
-```
-
-### Create Job
-
-```http
-POST /jobs
-```
-
-Example:
+The job record and Kafka outbox event are created in **one PostgreSQL transaction**. The publisher sends pending outbox events and records publication after Kafka acknowledgment. This pattern enables **at-least-once delivery**, not exactly-once execution.
+
+## What's implemented and verified locally
+
+| Component / capability | Status |
+| --- | --- |
+| REST: `POST /jobs`, `GET /jobs`, `GET /jobs/{id}` | Verified |
+| REST: `POST /jobs/{id}/retry` (DEAD only) | Verified |
+| REST: `DELETE /jobs/{id}` (QUEUED only) | Verified |
+| PostgreSQL job persistence, result JSON, timestamps | Verified |
+| Priority scheduling using `priority DESC, created_at ASC` | Implemented |
+| Worker goroutine pool and `FOR UPDATE SKIP LOCKED` | Verified |
+| Claim tokens, lease heartbeat, timeout and recovery | Verified in PostgreSQL worker |
+| Exponential backoff, retries, and DEAD state | Verified in PostgreSQL worker |
+| Kafka broker, producer, consumer group, explicit offset commits | Verified |
+| Transactional `job_outbox` and publisher | Verified |
+| Kafka event → specific job claim → successful execution | Verified |
+| Redis connectivity and `SET NX` lock + owner-safe unlock | Verified separately |
+| Docker images for API, Kafka worker, outbox publisher | Built |
+| Docker Compose: API, worker, publisher, Kafka, Redis | Verified running |
+| Idempotency table, service/repository and HTTP handler | Implemented locally; final 201/200/409 test **pending** |
+| Kubernetes cluster and workload deployment | **Not yet working** |
+| gRPC, Prometheus/Grafana, CI/CD, automated tests | **Pending** |
+
+### Verified end-to-end job
+
+A `sum` job submitted through the Docker API returned:
 
 ```json
 {
-  "type": "send_email",
-  "payload": {
-    "email": "test@example.com"
-  },
+  "id": "c36711977a7d8292",
+  "status": "SUCCESS",
+  "retry_count": 0,
+  "result": { "sum": 600 }
+}
+```
+
+Input payload: `{"numbers":[100,200,300]}`. The API connected to PostgreSQL, the outbox publisher delivered to Kafka, and the Kafka worker updated the result.
+
+## REST API
+
+| Method | Route | Purpose |
+| --- | --- | --- |
+| POST | `/jobs` | Submit job |
+| GET | `/jobs` | List jobs |
+| GET | `/jobs/{id}` | Retrieve job and status |
+| POST | `/jobs/{id}/retry` | Requeue a DEAD job |
+| DELETE | `/jobs/{id}` | Cancel a QUEUED job |
+
+Example submission:
+
+```json
+{
+  "type": "sum",
+  "payload": { "numbers": [100, 200, 300] },
   "priority": 10,
   "max_retries": 3
 }
 ```
 
-### List Jobs
+The local HTTP handler also supports an optional `Idempotency-Key` header. The intended behavior is first submission `201`, repeated identical submission `200` with the same ID, and reuse of the key for different content `409`. These cases still require complete end-to-end verification.
 
-```http
-GET /jobs
-```
-
-### Get Job by ID
-
-```http
-GET /jobs/{id}
-```
-
----
-
-# 12. Remaining Roadmap
-
-## Phase 1 - Improve Current API and Worker
-
-- [ ] Expose `last_error` in API responses
-- [ ] Expose `next_retry_at` in API responses
-- [ ] Add `FAILED` state if needed before retrying
-- [ ] Add `POST /jobs/{id}/retry`
-- [ ] Add `DELETE /jobs/{id}` / cancel job
-- [ ] Add `CANCELLED` state
-- [ ] Validate allowed job types
-- [ ] Validate payload structure
-- [ ] Add request size limits
-- [ ] Add graceful API shutdown
-- [ ] Add graceful worker shutdown
-- [ ] Add context timeouts
-- [ ] Add per-job execution timeout
-- [ ] Add database indexes for frequently queried columns
-- [ ] Add database migrations instead of running SQL manually
-- [ ] Add structured logging
-
----
-
-## Phase 2 - Worker Improvements
-
-- [ ] Build a worker pool using goroutines
-- [ ] Use Go channels
-- [ ] Configure worker concurrency
-- [ ] Add worker IDs
-- [ ] Track which worker owns a job
-- [ ] Add worker heartbeat
-- [ ] Detect dead workers
-- [ ] Add job lease / lease expiration
-- [ ] Requeue jobs abandoned by crashed workers
-- [ ] Add worker health endpoint
-- [ ] Add clean shutdown while finishing active jobs
-
----
-
-## Phase 3 - Kafka
-
-Replace PostgreSQL polling as the primary job-delivery mechanism.
-
-Planned architecture:
+## How jobs are processed
 
 ```text
-Client
-  |
-  v
-Go API
-  |
-  +----> PostgreSQL
-  |
-  v
-Kafka Producer
-  |
-  v
-Kafka Topic
-  |
-  +----> Worker 1
-  +----> Worker 2
-  +----> Worker 3
+QUEUED --claim--> PROCESSING --success--> SUCCESS
+  ^                    |
+  |                    +--failure--> QUEUED (retry/backoff) or DEAD
+  +--expired lease-----+
+
+QUEUED --cancel--> CANCELLED
+DEAD --manual retry--> QUEUED
 ```
 
-Tasks:
+- PostgreSQL row locks and claim tokens prevent concurrent database ownership of the same queued job.
+- The polling worker renews leases and can recover abandoned jobs; a forced-crash recovery test was completed.
+- The Kafka worker consumes events and claims the referenced job ID directly.
+- Duplicate notifications, retries after a Kafka worker crash, and external side-effect idempotency require more work. The present proof of concept must **not** be described as exactly-once or production-grade.
 
-- [ ] Install/run Kafka locally
-- [ ] Add Kafka producer
-- [ ] Publish job after creation
-- [ ] Add Kafka consumer
-- [ ] Add consumer groups
-- [ ] Add multiple partitions
-- [ ] Understand offset commits
-- [ ] Handle consumer rebalance
-- [ ] Handle duplicate delivery
-- [ ] Decide commit-before/after-processing semantics
-- [ ] Add retry topics
-- [ ] Add Dead Letter Queue topic
-- [ ] Add Kafka failure handling
-
-Concepts to understand:
-
-- Producer
-- Consumer
-- Broker
-- Topic
-- Partition
-- Offset
-- Consumer group
-- Replication
-- At-most-once
-- At-least-once
-- Exactly-once concepts
-
----
-
-## Phase 4 - Idempotency
-
-Kafka commonly provides at-least-once delivery, so workers must safely handle duplicate messages.
-
-Tasks:
-
-- [ ] Add idempotency key
-- [ ] Prevent duplicate execution
-- [ ] Store execution state
-- [ ] Handle duplicate Kafka messages
-- [ ] Test duplicate job delivery
-
-Example:
+## Project layout (latest local working tree)
 
 ```text
-job-123 arrives twice
-        |
-        v
-only one execution should happen
+cmd/
+  api/
+  worker/
+  kafka-test/
+  kafka-consumer/
+  kafka-worker/
+  outbox-publisher/
+  redis-test/
+  redis-lock-test/
+internal/
+  database/
+  handler/
+  kafka/
+  model/
+  redisclient/
+  repository/
+  service/
+  worker/
+Dockerfile
+compose.kafka.yml
+compose.redis.yml
+compose.apps.yml
+go.mod
+go.sum
+README.md
 ```
 
----
+Some paths may not appear on GitHub until the updated local code is pushed.
 
-## Phase 5 - Redis
+## Running locally
 
-Planned Redis use cases:
+### Prerequisites
 
-- [ ] Job caching
-- [ ] Idempotency keys
-- [ ] Distributed locks
-- [ ] Worker heartbeat
-- [ ] Rate limiting
-- [ ] Temporary execution metadata
+- Go, Git, Docker Desktop with Linux containers
+- PostgreSQL running locally with a `task_scheduler` database and the required `jobs`, `job_outbox`, and `job_idempotency` schema
+- Optional Postman or cURL for API verification
 
-Example cache flow:
+**Database migrations are still TODO**; the development schema was assembled manually.
 
-```text
-GET /jobs/{id}
-      |
-      v
-    Redis
-   /     \
-hit      miss
- |         |
-return   PostgreSQL
-           |
-           v
-         Redis
+### Native Go (Windows CMD)
+
+Set your own URL-encoded PostgreSQL password (do not commit or share it):
+
+```bat
+set "DATABASE_URL=postgres://postgres:YOUR_URL_ENCODED_PASSWORD@localhost:5432/task_scheduler?sslmode=disable"
+go run ./cmd/api
 ```
 
----
+Additional processes may be started in separate CMD terminals with the required environment variables:
 
-## Phase 6 - Dead Letter Queue
-
-Current `DEAD` jobs are stored in PostgreSQL.
-
-Planned improvement:
-
-- [ ] Create Kafka DLQ topic
-- [ ] Publish permanently failed jobs to DLQ
-- [ ] Store failure reason
-- [ ] Add DLQ inspection API
-- [ ] Add manual replay/retry from DLQ
-
----
-
-## Phase 7 - Priority Scheduling with Kafka
-
-Kafka is not a native priority queue.
-
-Possible implementation:
-
-```text
-jobs-high
-jobs-medium
-jobs-low
+```bat
+go run ./cmd/worker
+go run ./cmd/outbox-publisher
+go run ./cmd/kafka-worker
 ```
 
-Tasks:
+For isolated Kafka execution tests, stop the database-polling worker so it cannot claim the same queued job before the Kafka worker.
 
-- [ ] Create priority topics
-- [ ] Route jobs based on priority
-- [ ] Define fair scheduling policy
-- [ ] Avoid starvation of low-priority jobs
-- [ ] Document the trade-off
+### Docker Compose (locally verified topology)
 
----
+PostgreSQL stays on the **Windows host**. The Go services, Kafka, and Redis run in Docker.
 
-## Phase 8 - REST and gRPC
-
-REST will remain the external API.
-
-Planned gRPC usage:
-
-- [ ] Define Protocol Buffer files
-- [ ] Generate Go gRPC code
-- [ ] Add internal worker/scheduler service
-- [ ] Implement unary RPC
-- [ ] Learn streaming RPC
-- [ ] Compare REST vs gRPC
-
----
-
-## Phase 9 - Docker
-
-Containerize:
-
-- [ ] API
-- [ ] Worker
-- [ ] PostgreSQL
-- [ ] Redis
-- [ ] Kafka
-
-Tasks:
-
-- [ ] Create API Dockerfile
-- [ ] Create worker Dockerfile
-- [ ] Create `docker-compose.yml`
-- [ ] Configure environment variables
-- [ ] Add health checks
-- [ ] Start complete local stack with one command
-
-Target:
-
-```bash
-docker compose up
+```bat
+set "DOCKER_DATABASE_URL=postgres://postgres:YOUR_URL_ENCODED_PASSWORD@host.docker.internal:5432/task_scheduler?sslmode=disable"
+docker build --build-arg APP=api -t scheduler-api:local .
+docker build --build-arg APP=kafka-worker -t scheduler-kafka-worker:local .
+docker build --build-arg APP=outbox-publisher -t scheduler-outbox-publisher:local .
+docker compose -f compose.kafka.yml -f compose.redis.yml -f compose.apps.yml up -d --no-build
+docker compose -f compose.kafka.yml -f compose.redis.yml -f compose.apps.yml ps
 ```
 
----
+The tested Docker API is at **`http://localhost:8081`**, mapped to container port 8080. Host port 8081 was chosen because port 8080 was occupied locally. Environment variables are set per CMD terminal.
 
-## Phase 10 - Kubernetes
+Test:
 
-Deploy:
+1. POST the example JSON to `http://localhost:8081/jobs`.
+2. Get the returned job ID.
+3. GET `http://localhost:8081/jobs/{id}` and verify `SUCCESS` and `{"sum":600}`.
 
-- [ ] API Deployment
-- [ ] API Service
-- [ ] Worker Deployment
-- [ ] ConfigMap
-- [ ] Secret
-- [ ] Readiness probe
-- [ ] Liveness probe
-- [ ] Rolling updates
-- [ ] Multiple replicas
-- [ ] Horizontal Pod Autoscaler
+## Remaining development roadmap
 
-Target architecture:
+### P0 — Correctness and test coverage
 
-```text
-               Load Balancer
-                    |
-              +-----v------+
-              | API Service |
-              +-----+------+
-                    |
-             +------+------+
-             |             |
-          API Pod 1     API Pod 2
+- [ ] Verify idempotency `201` / `200` / `409` cases, including concurrent submissions.
+- [ ] Implement durable re-dispatch of retries for Kafka-driven execution; currently the polling worker handles retries separately.
+- [ ] Handle failed Kafka callbacks, offset commit policy, rebalance, duplicate delivery and replay robustly.
+- [ ] Integrate expired-lease recovery into the Kafka-driven architecture.
+- [ ] Prevent duplicate external side effects, not only double database claims.
+- [ ] Write versioned database migrations and schema setup instructions.
+- [ ] Add unit and integration tests; `go test ./...` currently mostly reports **[no test files]**.
+- [ ] Test failed workers, restarted API, lost Kafka/PostgreSQL connectivity, malformed payloads, and timeout behavior.
 
-                  Kafka
-                    |
-          +---------+---------+
-          |         |         |
-       Worker 1  Worker 2  Worker 3
-```
+### P1 — Infrastructure and deployment
 
----
+- [ ] Integrate Redis in actual scheduler code for caching, coordination or rate limiting; handle lock expiration and failures safely.
+- [ ] Build a portable full-stack Compose setup including PostgreSQL, persistent volume, health checks, and safe startup ordering.
+- [ ] Enable Docker Desktop Kubernetes and configure a valid `kubectl` context; at last check no contexts or reachable nodes were present.
+- [ ] Add Kubernetes API/worker Deployments, Services, ConfigMaps, Secrets, probes, rollout and scaling tests.
+- [ ] Improve Kafka availability and operational handling; current development uses a single broker.
 
-## Phase 11 - Autoscaling
+### P2 — Production hardening and portfolio polish
 
-- [ ] Measure Kafka consumer lag
-- [ ] Scale workers based on workload
-- [ ] Test worker scale-up
-- [ ] Test worker scale-down
-- [ ] Document partition-count limitations
+- [ ] Add Prometheus metrics and Grafana dashboards for throughput, latency, errors and Kafka lag.
+- [ ] Add gRPC/Protobuf internal API if justified.
+- [ ] Add Kafka dead-letter queue and manual inspection/replay.
+- [ ] Document Kafka-vs-priority scheduling trade-offs and fairness policy.
+- [ ] Add authentication, authorization, rate limiting, input limits, TLS and secure secret management.
+- [ ] Implement GitHub Actions for formatting, vetting, tests and Docker image builds.
+- [ ] Perform load and fault-injection tests; publish only measured performance numbers.
+- [ ] Add architecture diagrams, operational runbooks and a license.
 
----
+## Engineering concepts demonstrated
 
-## Phase 12 - Monitoring
+Go concurrency, goroutines, database transactions and advisory locks, PostgreSQL `FOR UPDATE SKIP LOCKED`, leases and fencing via claim tokens, Kafka consumer groups and offsets, transactional outbox, at-least-once delivery, Redis locking, multi-stage Docker builds, and Docker Compose integration.
 
-Use:
-
-- Prometheus
-- Grafana
-
-Metrics:
-
-- [ ] `jobs_created_total`
-- [ ] `jobs_completed_total`
-- [ ] `jobs_failed_total`
-- [ ] `jobs_dead_total`
-- [ ] `job_processing_duration`
-- [ ] API request latency
-- [ ] Worker count
-- [ ] Active jobs
-- [ ] Queue size
-- [ ] Kafka consumer lag
-- [ ] Retry count
-
-Grafana dashboards:
-
-- [ ] Jobs per second
-- [ ] Success/failure rate
-- [ ] P50 latency
-- [ ] P95 latency
-- [ ] P99 latency
-- [ ] Worker utilization
-- [ ] Kafka lag
-
----
-
-## Phase 13 - Testing
-
-### Unit Tests
-
-- [ ] Job service
-- [ ] Validation
-- [ ] Retry logic
-- [ ] Priority rules
-- [ ] Backoff calculation
-- [ ] Job state transitions
-
-### Integration Tests
-
-- [ ] API -> PostgreSQL
-- [ ] API -> Kafka
-- [ ] Kafka -> Worker
-- [ ] Worker -> PostgreSQL
-- [ ] Worker -> Redis
-
-### Failure Tests
-
-- [ ] Worker crash
-- [ ] API restart
-- [ ] PostgreSQL unavailable
-- [ ] Redis unavailable
-- [ ] Kafka unavailable
-- [ ] Duplicate job
-- [ ] Invalid payload
-- [ ] Job timeout
-- [ ] Network interruption
-
----
-
-## Phase 14 - Load Testing
-
-Use a load-testing tool such as k6.
-
-Tests:
-
-- [ ] 100 jobs
-- [ ] 1,000 jobs
-- [ ] 10,000 jobs
-- [ ] Multiple API clients
-- [ ] Multiple workers
-
-Measure:
-
-- Requests/sec
-- Jobs/sec
-- P50 latency
-- P95 latency
-- P99 latency
-- Failure rate
-- Queue delay
-- End-to-end processing latency
-
-Only publish performance numbers that were actually measured.
-
----
-
-## Phase 15 - Security and Production Hardening
-
-- [ ] Do not commit passwords/secrets
-- [ ] Use environment variables
-- [ ] Kubernetes Secrets
-- [ ] Authentication
-- [ ] Authorization
-- [ ] API rate limiting
-- [ ] Input validation
-- [ ] SQL injection protection
-- [ ] TLS
-- [ ] CORS policy
-- [ ] Audit logging
-- [ ] Database connection pool tuning
-- [ ] Resource limits
-- [ ] Job payload size limits
-
----
-
-## Phase 16 - CI/CD
-
-- [ ] GitHub Actions
-- [ ] Run `go test ./...`
-- [ ] Run formatting checks
-- [ ] Run static analysis
-- [ ] Build Docker images
-- [ ] Push images
-- [ ] Optional automated deployment
-
----
-
-# 13. Final Target Architecture
-
-```text
-                            CLIENT
-                               |
-                               | REST
-                               v
-                       +---------------+
-                       |    Go API     |
-                       +-------+-------+
-                               |
-                  +------------+------------+
-                  |                         |
-                  v                         v
-            +-----------+             +---------+
-            | PostgreSQL|             |  Redis  |
-            | Job State |             | Cache / |
-            +-----------+             | Locks   |
-                  |                   +---------+
-                  |
-                  v
-              +-------+
-              | Kafka |
-              +---+---+
-                  |
-       +----------+----------+
-       |          |          |
-       v          v          v
-    Worker 1   Worker 2   Worker 3
-       |          |          |
-       +----------+----------+
-                  |
-                  v
-           Retry / DLQ
-
-       +----------------------+
-       | Prometheus + Grafana |
-       +----------------------+
-
-              Kubernetes
-```
-
----
-
-# 14. Interview Topics Covered by This Project
-
-This project is intended to demonstrate understanding of:
-
-### Backend Engineering
-- REST APIs
-- Layered architecture
-- Validation
-- Database persistence
-- Connection pooling
-- Error handling
-
-### Go
-- Goroutines
-- Channels
-- Context
-- Worker pools
-- Concurrency
-- Graceful shutdown
-
-### Databases
-- PostgreSQL
-- Transactions
-- Row locking
-- JSONB
-- Indexes
-- ACID
-- Isolation
-- `FOR UPDATE SKIP LOCKED`
-
-### Distributed Systems
-- Message queues
-- Kafka
-- Consumer groups
-- Partitions
-- Retries
-- Exponential backoff
-- Dead Letter Queues
-- Idempotency
-- Distributed locks
-- Worker failure recovery
-- Horizontal scaling
-
-### DevOps
-- Docker
-- Docker Compose
-- Kubernetes
-- Autoscaling
-- Prometheus
-- Grafana
-- CI/CD
-
----
-
-# 15. Key Interview Questions to Prepare
-
-Before putting this project strongly on a resume, be able to answer:
-
-1. Why did you build a distributed task scheduler?
-2. Why Go?
-3. Why PostgreSQL?
-4. Why Kafka instead of polling PostgreSQL?
-5. Why Redis?
-6. What does `FOR UPDATE SKIP LOCKED` do?
-7. How do two workers avoid processing the same job?
-8. What happens if a worker crashes during execution?
-9. How do retries work?
-10. Why use exponential backoff?
-11. What is a Dead Letter Queue?
-12. What is idempotency?
-13. What happens if Kafka delivers the same message twice?
-14. At-most-once vs at-least-once delivery?
-15. Why can't Kafka directly provide strict priority scheduling?
-16. How would you process one million jobs?
-17. What is the system bottleneck?
-18. How would you horizontally scale workers?
-19. What happens when PostgreSQL goes down?
-20. How would you monitor the system?
-21. REST vs gRPC?
-22. How would Kubernetes help?
-23. How would you prevent low-priority job starvation?
-24. How would you safely cancel a running job?
-25. How would you measure throughput and latency?
-
----
-
-# 16. Resume Goal
-
-After the full project is implemented and benchmarked, a resume bullet can be based on real measured results, for example:
-
-> Built a fault-tolerant distributed task-processing platform in Go using Kafka, Redis, PostgreSQL, and Kubernetes, implementing priority scheduling, concurrent workers, retries, idempotency, failure recovery, REST/gRPC APIs, and horizontal scaling.
-
-Do **not** add throughput, latency, availability, or scale numbers until they have actually been measured.
-
----
-
-## Current Development Status
-
-```text
-Core API                    COMPLETE
-PostgreSQL Persistence      COMPLETE
-Priority Worker             COMPLETE
-Safe Multi-Worker Claiming  COMPLETE
-Retry Logic                 COMPLETE
-Exponential Backoff         COMPLETE
-DEAD Job Handling           COMPLETE
-
-Kafka                       TODO
-Redis                       TODO
-Idempotency                 TODO
-Dead Letter Queue           TODO
-Worker Heartbeats           TODO
-Crash Recovery              TODO
-gRPC                        TODO
-Docker                      TODO
-Kubernetes                  TODO
-Prometheus/Grafana          TODO
-Testing                     TODO
-Load Testing                TODO
-CI/CD                       TODO
-```
-
----
-
-## License
-
-Add a license before public/reusable distribution if desired.
+**Security:** Do not commit plaintext passwords, `.env` secrets, compiled executables or private keys. Rotate credentials that have been accidentally exposed. This repository is a **development portfolio project**, not a production deployment.
