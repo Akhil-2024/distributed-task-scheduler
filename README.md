@@ -1,231 +1,87 @@
 # Distributed Task Scheduler & Fault-Tolerant Job Processing Platform
 
-A Go-based asynchronous background-job platform using **PostgreSQL, Apache Kafka, Redis, REST APIs, and Docker**. The project explores durable scheduling, concurrent workers, transactional messaging, retries, and failure recovery.
-
-> **Status — 21 Nov 2026:** The complete Docker-hosted **REST API → PostgreSQL transactional outbox → Kafka → Kafka worker → PostgreSQL** path has been verified locally. **Important:** the latest application source currently lives in the developer's local workspace and may not yet be reflected by this GitHub branch. This README tracks both locally verified features and remaining work; it does not imply all listed files have already been pushed.
+A **Python 3.12 / FastAPI** port of the original Go project. It demonstrates priority scheduling, concurrent background workers, PostgreSQL transactions, Redis coordination, Kafka event delivery, retry handling and recovery. The original implementation remains in repository history.
 
 ## Architecture
 
 ```text
-Postman / Client
-      |
-      v
-Go REST API (Docker, host port 8081)
-      |
-      v
-PostgreSQL (Windows host; durable source of truth)
-      |                  |
-      | jobs             | job_outbox
-      ^                  v
-      |             Outbox Publisher (Docker)
-      |                  |
-      |                  v
-      |            Apache Kafka: jobs topic
-      |                  |
-      |                  v
-      +------------ Kafka Worker (Docker)
-                     claim specific job_id,
-                     execute and update results
-
-Redis (Docker): client connection and short-lived lock utility
-tested separately; not yet wired into the job execution path.
+REST / gRPC -> Python API -> PostgreSQL (jobs + idempotency + outbox)
+                                  |
+                                  +-> publisher -> Kafka jobs topic
+                                                         |
+Redis short recovery-leader lease -> worker pool <-------+
+                                  -> priority claim in PostgreSQL
+                                  -> execute / retry / finalize
 ```
 
-The job record and Kafka outbox event are created in **one PostgreSQL transaction**. The publisher sends pending outbox events and records publication after Kafka acknowledgment. This pattern enables **at-least-once delivery**, not exactly-once execution.
+PostgreSQL is the authoritative priority queue: workers receive Kafka wake-up notifications and independently poll claimable rows, ordered by priority descending then creation time. Kafka is not a strict priority queue. Multiple worker threads/processes use `FOR UPDATE SKIP LOCKED`; a UUID claim token and 60-second lease fence stale completion writes. The built-in operations take at most 30 seconds. Recovery moves expired claims to QUEUED or DEAD and counts crashes toward the retry budget. Redis coordinates recovery scans, but PostgreSQL correctness does not depend on Redis.
 
-## What's implemented and verified locally
+The API creates both the job and outbox row in one transaction. Publisher marks an outbox row delivered only after Kafka acknowledgment. Duplicate notifications are safe because job claims are atomic. Delivery is **at least once**; arbitrary external side effects are not exactly-once. Email is simulated. Outbox notifications for delayed retries may precede their eligibility; DB polling guarantees eligible work can still be found.
 
-| Component / capability | Status |
-| --- | --- |
-| REST: `POST /jobs`, `GET /jobs`, `GET /jobs/{id}` | Verified |
-| REST: `POST /jobs/{id}/retry` (DEAD only) | Verified |
-| REST: `DELETE /jobs/{id}` (QUEUED only) | Verified |
-| PostgreSQL job persistence, result JSON, timestamps | Verified |
-| Priority scheduling using `priority DESC, created_at ASC` | Implemented |
-| Worker goroutine pool and `FOR UPDATE SKIP LOCKED` | Verified |
-| Claim tokens, lease heartbeat, timeout and recovery | Verified in PostgreSQL worker |
-| Exponential backoff, retries, and DEAD state | Verified in PostgreSQL worker |
-| Kafka broker, producer, consumer group, explicit offset commits | Verified |
-| Transactional `job_outbox` and publisher | Verified |
-| Kafka event → specific job claim → successful execution | Verified |
-| Redis connectivity and `SET NX` lock + owner-safe unlock | Verified separately |
-| Docker images for API, Kafka worker, outbox publisher | Built |
-| Docker Compose: API, worker, publisher, Kafka, Redis | Verified running |
-| Idempotency table, service/repository and HTTP handler | Implemented locally; final 201/200/409 test **pending** |
-| Kubernetes cluster and workload deployment | **Not yet working** |
-| gRPC, Prometheus/Grafana, CI/CD, automated tests | **Pending** |
+## Run locally
 
-### Verified end-to-end job
+Install Docker Desktop (Linux containers); use a new database volume for this Python schema. Back up an old Go database before attempting a separate migration; this port does not migrate its old schema/data.
 
-A `sum` job submitted through the Docker API returned:
-
-```json
-{
-  "id": "c36711977a7d8292",
-  "status": "SUCCESS",
-  "retry_count": 0,
-  "result": { "sum": 600 }
-}
+```bash
+docker compose up -d --build
+docker compose ps
+docker compose logs -f api worker publisher
 ```
 
-Input payload: `{"numbers":[100,200,300]}`. The API connected to PostgreSQL, the outbox publisher delivered to Kafka, and the Kafka worker updated the result.
+REST API and Swagger: http://localhost:8081/docs  
+gRPC: localhost:50051, service contract in `app/scheduler.proto`. gRPC is development-only, insecure transport; use TLS and authentication before exposure.
 
-## REST API
-
-| Method | Route | Purpose |
-| --- | --- | --- |
-| POST | `/jobs` | Submit job |
-| GET | `/jobs` | List jobs |
-| GET | `/jobs/{id}` | Retrieve job and status |
-| POST | `/jobs/{id}/retry` | Requeue a DEAD job |
-| DELETE | `/jobs/{id}` | Cancel a QUEUED job |
-
-Example submission:
-
-```json
-{
-  "type": "sum",
-  "payload": { "numbers": [100, 200, 300] },
-  "priority": 10,
-  "max_retries": 3
-}
+```bash
+curl -X POST http://localhost:8081/jobs -H "Content-Type: application/json" -H "Idempotency-Key: example-1" -d '{"type":"sum","payload":{"numbers":[100,200,300]},"priority":10,"max_retries":3}'
 ```
 
-The local HTTP handler also supports an optional `Idempotency-Key` header. The intended behavior is first submission `201`, repeated identical submission `200` with the same ID, and reuse of the key for different content `409`. These cases still require complete end-to-end verification.
+Copy the returned job ID and call `GET /jobs/{id}`. Expected final result: `{"sum":600}` with SUCCESS status. Repeat the identical request and key for 200 with the same ID; a different request using the key returns 409.
 
-## How jobs are processed
+| Method | Endpoint | Function |
+|---|---|---|
+| POST | /jobs | Create job (optional Idempotency-Key) |
+| GET | /jobs | Paginated list |
+| GET | /jobs/{id} | Status/result |
+| POST | /jobs/{id}/retry | Requeue DEAD job |
+| DELETE | /jobs/{id} | Cancel QUEUED job |
+| GET | /health | PostgreSQL readiness |
+| GET | /metrics | Prometheus text-format state and outbox counts |
 
-```text
-QUEUED --claim--> PROCESSING --success--> SUCCESS
-  ^                    |
-  |                    +--failure--> QUEUED (retry/backoff) or DEAD
-  +--expired lease-----+
+gRPC methods: SubmitJob and GetJob. Generate Python stubs locally with `python -m grpc_tools.protoc -I. --python_out=. --grpc_python_out=. app/scheduler.proto`. Supported task types: sum, sleep, noop, send_email (simulated), fail, fail_email. The fail tasks intentionally demonstrate exponential retry and DEAD handling.
 
-QUEUED --cancel--> CANCELLED
-DEAD --manual retry--> QUEUED
+## Tests
+
+```bash
+python -m pip install -r requirements.txt -r requirements-dev.txt
+python -m unittest discover -s tests
+# with compose running:
+python tests/smoke.py
 ```
 
-- PostgreSQL row locks and claim tokens prevent concurrent database ownership of the same queued job.
-- The polling worker renews leases and can recover abandoned jobs; a forced-crash recovery test was completed.
-- The Kafka worker consumes events and claims the referenced job ID directly.
-- Duplicate notifications, retries after a Kafka worker crash, and external side-effect idempotency require more work. The present proof of concept must **not** be described as exactly-once or production-grade.
+Optional PostgreSQL integration tests: point DATABASE_URL at a **fresh isolated disposable PostgreSQL database**, set RUN_DB_TESTS=1, install httpx and run unittest discovery without running worker processes. CI runs the unit tests and Compose smoke tests. Do not set RUN_DB_TESTS on a shared or production database.
 
-## Project layout (latest local working tree)
+## Kubernetes templates
 
-```text
-cmd/
-  api/
-  worker/
-  kafka-test/
-  kafka-consumer/
-  kafka-worker/
-  outbox-publisher/
-  redis-test/
-  redis-lock-test/
-internal/
-  database/
-  handler/
-  kafka/
-  model/
-  redisclient/
-  repository/
-  service/
-  worker/
-Dockerfile
-compose.kafka.yml
-compose.redis.yml
-compose.apps.yml
-go.mod
-go.sum
-README.md
+`k8s/workloads.yaml` contains API/worker/publisher deployments and an API service. Provision PostgreSQL, Redis and Kafka separately; build/push or load the image `scheduler-python:local` into your cluster and create a Secret named scheduler-config containing DATABASE_URL, REDIS_URL and KAFKA_BOOTSTRAP_SERVERS. Apply the manifests then port-forward the service. The gRPC service is available in Compose; Kubernetes gRPC service, TLS and cluster deployment validation remain future work.
+
+```bash
+docker build -t scheduler-python:local .
+kubectl apply -f k8s/workloads.yaml
+kubectl port-forward svc/scheduler-api 8081:8080
 ```
 
-Some paths may not appear on GitHub until the updated local code is pushed.
+## Repository layout
 
-## Running locally
+- app/api.py — FastAPI request handling and job lifecycle
+- app/db.py, schema.sql — transactional state, priority claims, leases and recovery
+- app/tasks.py — bounded task handlers and exponential backoff
+- app/worker.py, publisher.py — concurrent workers and Kafka publication
+- app/rpc.py, scheduler.proto — gRPC service
+- compose.yaml, Dockerfile, k8s/ — local stack and deployment templates
+- tests/ — unit, PostgreSQL integration and end-to-end smoke tests
 
-### Prerequisites
+## Verification status
 
-- Go, Git, Docker Desktop with Linux containers
-- PostgreSQL running locally with a `task_scheduler` database and the required `jobs`, `job_outbox`, and `job_idempotency` schema
-- Optional Postman or cURL for API verification
+Python unit tests and API import/schema checks passed during the port. Full Docker/Kafka, Redis, PostgreSQL integration, failure-injection and Kubernetes execution require an environment with network sockets and container services; no new production throughput or cloud deployment is claimed. This is a portfolio implementation, not a hardened production service. Add authentication, resource quotas, managed secrets, TLS, HA brokers, durable external effect idempotency, dashboards and measured load tests before production use.
 
-**Database migrations are still TODO**; the development schema was assembled manually.
-
-### Native Go (Windows CMD)
-
-Set your own URL-encoded PostgreSQL password (do not commit or share it):
-
-```bat
-set "DATABASE_URL=postgres://postgres:YOUR_URL_ENCODED_PASSWORD@localhost:5432/task_scheduler?sslmode=disable"
-go run ./cmd/api
-```
-
-Additional processes may be started in separate CMD terminals with the required environment variables:
-
-```bat
-go run ./cmd/worker
-go run ./cmd/outbox-publisher
-go run ./cmd/kafka-worker
-```
-
-For isolated Kafka execution tests, stop the database-polling worker so it cannot claim the same queued job before the Kafka worker.
-
-### Docker Compose (locally verified topology)
-
-PostgreSQL stays on the **Windows host**. The Go services, Kafka, and Redis run in Docker.
-
-```bat
-set "DOCKER_DATABASE_URL=postgres://postgres:YOUR_URL_ENCODED_PASSWORD@host.docker.internal:5432/task_scheduler?sslmode=disable"
-docker build --build-arg APP=api -t scheduler-api:local .
-docker build --build-arg APP=kafka-worker -t scheduler-kafka-worker:local .
-docker build --build-arg APP=outbox-publisher -t scheduler-outbox-publisher:local .
-docker compose -f compose.kafka.yml -f compose.redis.yml -f compose.apps.yml up -d --no-build
-docker compose -f compose.kafka.yml -f compose.redis.yml -f compose.apps.yml ps
-```
-
-The tested Docker API is at **`http://localhost:8081`**, mapped to container port 8080. Host port 8081 was chosen because port 8080 was occupied locally. Environment variables are set per CMD terminal.
-
-Test:
-
-1. POST the example JSON to `http://localhost:8081/jobs`.
-2. Get the returned job ID.
-3. GET `http://localhost:8081/jobs/{id}` and verify `SUCCESS` and `{"sum":600}`.
-
-## Remaining development roadmap
-
-### P0 — Correctness and test coverage
-
-- [ ] Verify idempotency `201` / `200` / `409` cases, including concurrent submissions.
-- [ ] Implement durable re-dispatch of retries for Kafka-driven execution; currently the polling worker handles retries separately.
-- [ ] Handle failed Kafka callbacks, offset commit policy, rebalance, duplicate delivery and replay robustly.
-- [ ] Integrate expired-lease recovery into the Kafka-driven architecture.
-- [ ] Prevent duplicate external side effects, not only double database claims.
-- [ ] Write versioned database migrations and schema setup instructions.
-- [ ] Add unit and integration tests; `go test ./...` currently mostly reports **[no test files]**.
-- [ ] Test failed workers, restarted API, lost Kafka/PostgreSQL connectivity, malformed payloads, and timeout behavior.
-
-### P1 — Infrastructure and deployment
-
-- [ ] Integrate Redis in actual scheduler code for caching, coordination or rate limiting; handle lock expiration and failures safely.
-- [ ] Build a portable full-stack Compose setup including PostgreSQL, persistent volume, health checks, and safe startup ordering.
-- [ ] Enable Docker Desktop Kubernetes and configure a valid `kubectl` context; at last check no contexts or reachable nodes were present.
-- [ ] Add Kubernetes API/worker Deployments, Services, ConfigMaps, Secrets, probes, rollout and scaling tests.
-- [ ] Improve Kafka availability and operational handling; current development uses a single broker.
-
-### P2 — Production hardening and portfolio polish
-
-- [ ] Add Prometheus metrics and Grafana dashboards for throughput, latency, errors and Kafka lag.
-- [ ] Add gRPC/Protobuf internal API if justified.
-- [ ] Add Kafka dead-letter queue and manual inspection/replay.
-- [ ] Document Kafka-vs-priority scheduling trade-offs and fairness policy.
-- [ ] Add authentication, authorization, rate limiting, input limits, TLS and secure secret management.
-- [ ] Implement GitHub Actions for formatting, vetting, tests and Docker image builds.
-- [ ] Perform load and fault-injection tests; publish only measured performance numbers.
-- [ ] Add architecture diagrams, operational runbooks and a license.
-
-## Engineering concepts demonstrated
-
-Go concurrency, goroutines, database transactions and advisory locks, PostgreSQL `FOR UPDATE SKIP LOCKED`, leases and fencing via claim tokens, Kafka consumer groups and offsets, transactional outbox, at-least-once delivery, Redis locking, multi-stage Docker builds, and Docker Compose integration.
-
-**Security:** Do not commit plaintext passwords, `.env` secrets, compiled executables or private keys. Rotate credentials that have been accidentally exposed. This repository is a **development portfolio project**, not a production deployment.
+**Resume-safe description (after you run and understand the implementation):** Python/FastAPI distributed job scheduler with PostgreSQL priority claims, concurrent workers, retries and lease recovery, transactional Kafka outbox, Redis coordination, REST/gRPC, Docker, Kubernetes manifests and monitoring endpoint.

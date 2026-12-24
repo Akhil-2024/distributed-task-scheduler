@@ -1,0 +1,95 @@
+# The referenced Secret and scheduler-python image must exist before applying.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scheduler-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: scheduler-api
+  template:
+    metadata:
+      labels:
+        app: scheduler-api
+    spec:
+      containers:
+        - name: api
+          image: scheduler-python:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - secretRef:
+                name: scheduler-config
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+          resources:
+            requests: {cpu: "100m", memory: "128Mi"}
+            limits: {cpu: "1", memory: "512Mi"}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scheduler-api
+spec:
+  selector:
+    app: scheduler-api
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scheduler-worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: scheduler-worker
+  template:
+    metadata:
+      labels:
+        app: scheduler-worker
+    spec:
+      containers:
+        - name: worker
+          image: scheduler-python:local
+          imagePullPolicy: IfNotPresent
+          command: ["python","-m","app.worker"]
+          envFrom:
+            - secretRef:
+                name: scheduler-config
+          resources:
+            requests: {cpu: "100m", memory: "128Mi"}
+            limits: {cpu: "1", memory: "512Mi"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scheduler-publisher
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scheduler-publisher
+  template:
+    metadata:
+      labels:
+        app: scheduler-publisher
+    spec:
+      containers:
+        - name: publisher
+          image: scheduler-python:local
+          imagePullPolicy: IfNotPresent
+          command: ["python","-m","app.publisher"]
+          envFrom:
+            - secretRef:
+                name: scheduler-config
+          resources:
+            requests: {cpu: "100m", memory: "128Mi"}
+            limits: {cpu: "1", memory: "512Mi"}

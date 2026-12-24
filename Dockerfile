@@ -1,30 +1,11 @@
-
-# Stage 1: Build Go application
-FROM golang:1-alpine AS builder
-
+FROM python:3.12-slim
 WORKDIR /app
-
-COPY go.mod go.sum ./
-RUN go mod download
-
-COPY . .
-
-ARG APP=api
-
-RUN CGO_ENABLED=0 GOOS=linux \
-    go build -trimpath -o /app/server ./cmd/${APP}
-
-# Stage 2: Runtime
-FROM alpine:latest
-
-RUN apk add --no-cache ca-certificates
-
-WORKDIR /app
-
-COPY --from=builder /app/server ./server
-
-USER 10001:10001
-
-EXPOSE 8080
-
-CMD ["./server"]
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app ./app
+RUN python -m grpc_tools.protoc -I. --python_out=. --grpc_python_out=. app/scheduler.proto
+RUN useradd --create-home service
+USER service
+EXPOSE 8080 50051
+CMD ["uvicorn","app.api:app","--host","0.0.0.0","--port","8080"]

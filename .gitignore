@@ -1,7 +1,7 @@
-*.exe
 .env
-.env.*
-!.env.example
-*.log
-*.pem
-*.key
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+app/scheduler_pb2.py
+app/scheduler_pb2_grpc.py
