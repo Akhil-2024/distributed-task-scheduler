@@ -1,0 +1,28 @@
+name: Python scheduler CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m unittest discover -s tests
+      - run: docker compose up -d --build
+      - run: |
+          for i in {1..60}; do curl -fsS http://localhost:8081/health && exit 0; sleep 2; done
+          exit 1
+      - run: python tests/smoke.py
+      - run: |
+          for i in {1..60}; do
+            count=$(docker compose exec -T postgres psql -U scheduler -d scheduler -Atc 'SELECT count(*) FROM job_outbox WHERE published_at IS NOT NULL')
+            [[ "$count" -gt 0 ]] && exit 0
+            sleep 2
+          done
+          exit 1
+      - if: always()
+        run: docker compose logs --tail=100
+      - if: always()
+        run: docker compose down -v

@@ -1,0 +1,17 @@
+syntax = "proto3";
+package scheduler;
+
+service Scheduler {
+  rpc SubmitJob(SubmitJobRequest) returns (JobResponse);
+  rpc GetJob(GetJobRequest) returns (JobResponse);
+}
+
+message SubmitJobRequest {
+  string type = 1;
+  string payload_json = 2;
+  int32 priority = 3;
+  optional int32 max_retries = 4;
+  string idempotency_key = 5;
+}
+message GetJobRequest { string job_id = 1; }
+message JobResponse { string job_json = 1; bool created = 2; }
