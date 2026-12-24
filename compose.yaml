@@ -21,8 +21,18 @@ services:
       interval: 3s
       timeout: 2s
       retries: 30
+  kafka-init:
+    image: apache/kafka:4.1.0
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c", "chown -R 1000:1000 /tmp/kraft-combined-logs"]
+    volumes:
+      - kafka_python_data:/tmp/kraft-combined-logs
   kafka:
     image: apache/kafka:4.1.0
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: on-failure
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -40,6 +50,11 @@ services:
       KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
     volumes:
       - kafka_python_data:/tmp/kraft-combined-logs
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 24
   api:
     build: .
     ports:
@@ -54,7 +69,7 @@ services:
       redis:
         condition: service_healthy
       kafka:
-        condition: service_started
+        condition: service_healthy
     restart: on-failure
   worker:
     build: .
